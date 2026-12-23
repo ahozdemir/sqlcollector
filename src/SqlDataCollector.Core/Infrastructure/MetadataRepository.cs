@@ -408,15 +408,48 @@ public sealed class MetadataRepository(SqlConnectionFactory factory)
             new { exportJobId })).AsList();
     }
 
-    public async Task SaveExportTableStateAsync(int exportJobId, string schema, string table, long loadId)
+    /// <summary>
+    /// Progress of one table of an all-tables export. The manifest so far is saved in the same transaction: from now on these rows are
+    /// not exported again, so the files must be listed even if the run ends before it uploads its manifest.
+    /// </summary>
+    public async Task SaveExportTableStateAsync(int exportJobId, string schema, string table, long loadId, PendingManifest? manifest = null)
     {
         await using var c = Conn();
+        await c.OpenAsync();
+        await using var tx = await c.BeginTransactionAsync();
         await c.ExecuteAsync("""
             UPDATE etl.ExportTableState SET LastExportedLoadId = @loadId, UpdatedAtUtc = SYSUTCDATETIME()
             WHERE ExportJobId = @exportJobId AND SchemaName = @schema AND TableName = @table;
             IF @@ROWCOUNT = 0
                 INSERT etl.ExportTableState (ExportJobId, SchemaName, TableName, LastExportedLoadId) VALUES (@exportJobId, @schema, @table, @loadId);
-            """, new { exportJobId, schema, table, loadId });
+            """, new { exportJobId, schema, table, loadId }, tx);
+        if (manifest is not null) await c.ExecuteAsync(SavePendingManifestSql, manifest, tx);
+        await tx.CommitAsync();
+    }
+
+    private const string SavePendingManifestSql =
+        "UPDATE etl.ExportRun SET PendingManifestName = @Name, PendingManifest = @Json WHERE ExportRunId = @ExportRunId;";
+
+    public async Task SavePendingManifestAsync(PendingManifest manifest)
+    {
+        await using var c = Conn();
+        await c.ExecuteAsync(SavePendingManifestSql, manifest);
+    }
+
+    /// <summary>Manifests that earlier runs of the job did not upload, oldest first.</summary>
+    public async Task<IReadOnlyList<PendingManifest>> GetPendingManifestsAsync(int exportJobId)
+    {
+        await using var c = Conn();
+        return (await c.QueryAsync<PendingManifest>("""
+            SELECT ExportRunId, PendingManifestName AS Name, PendingManifest AS Json FROM etl.ExportRun
+            WHERE ExportJobId = @exportJobId AND PendingManifest IS NOT NULL ORDER BY ExportRunId;
+            """, new { exportJobId })).AsList();
+    }
+
+    public async Task ClearPendingManifestAsync(long runId)
+    {
+        await using var c = Conn();
+        await c.ExecuteAsync("UPDATE etl.ExportRun SET PendingManifestName = NULL, PendingManifest = NULL WHERE ExportRunId = @runId;", new { runId });
     }
 
     public async Task ResetExportStateAsync(int exportJobId, string user)
@@ -1052,7 +1085,9 @@ public sealed class MetadataRepository(SqlConnectionFactory factory)
         long n = 0;
         n += await SqlHelpers.DeleteInBatchesAsync(c, "etl", "LoadRun", "StartedAtUtc < @cutoff AND Status NOT IN ('Running', 'CleanupPending')",
             p => p.AddWithValue("@cutoff", now.AddDays(-runLogDays)), batchSize, ct);
-        n += await SqlHelpers.DeleteInBatchesAsync(c, "etl", "ExportRun", "StartedAtUtc < @cutoff AND Status <> 'Running'",
+        // a run whose manifest is not uploaded yet stays until the next run of its job uploads it (unless the job is gone)
+        n += await SqlHelpers.DeleteInBatchesAsync(c, "etl", "ExportRun",
+            "StartedAtUtc < @cutoff AND Status <> 'Running' AND (PendingManifest IS NULL OR ExportJobId NOT IN (SELECT j.ExportJobId FROM etl.ExportJob j))",
             p => p.AddWithValue("@cutoff", now.AddDays(-runLogDays)), batchSize, ct);
         n += await SqlHelpers.DeleteInBatchesAsync(c, "etl", "AuditLog", "AtUtc < @cutoff",
             p => p.AddWithValue("@cutoff", now.AddDays(-auditDays)), batchSize, ct);

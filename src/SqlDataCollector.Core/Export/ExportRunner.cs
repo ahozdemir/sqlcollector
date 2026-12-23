@@ -125,6 +125,7 @@ public sealed class ExportRunner(
         {
             // the job's destination (GCS, S3, Azure Blob); a missing or inactive destination fails the run
             _store = await stores.ForExportAsync(job);
+            await UploadPendingManifestsAsync(job, ct);
 
             // Incremental/AllTables: always read from the primary so a lagging readable secondary cannot skip rows
             bool primary = job.ExportMode is ExportMode.Incremental or ExportMode.AllTables;
@@ -166,12 +167,12 @@ public sealed class ExportRunner(
             }
 
             if (job.WriteManifest)
-                await UploadManifestAsync(job, runId, local, nowUtc, new
+                await UploadManifestAsync(BuildManifest(job, runId, local, nowUtc, new
                 {
                     loadIdFrom = lo, loadIdTo = hi, totalRows = data.Rows, columns = data.Columns,
                     masked = data.Masked,
                     files = data.Parts.Select(p => new { objectName = p.ObjectName, rows = p.Rows, bytes = p.Bytes })
-                }, ObjectNameTemplate.CommonPrefix(job.ObjectNameTemplate, job.Name, job.SourceDatabase, local), ct);
+                }, ObjectNameTemplate.CommonPrefix(job.ObjectNameTemplate, job.Name, job.SourceDatabase, local)), ct);
 
             await repo.CompleteExportRunAsync(runId, exportJobId, "Succeeded", data.Rows, data.Parts.Count, data.Bytes, lo, hi,
                 string.Join(Environment.NewLine, data.Parts.Select(p => Store.Describe(p.ObjectName))),
@@ -219,6 +220,7 @@ public sealed class ExportRunner(
         var privacyWarnings = new List<string>();
         long totalRows = 0, totalBytes = 0;
         int totalFiles = 0, ok = 0, failed = 0, skipped = 0;
+        var manifestPrefix = ObjectNameTemplate.CommonPrefix(job.ObjectNameTemplate, job.Name, job.SourceDatabase, local);
 
         foreach (var t in tables)
         {
@@ -247,23 +249,31 @@ public sealed class ExportRunner(
                     ObjectNameTemplate.Sanitize(t.TableName), t.SchemaName, t.TableName, local,
                     Path.Combine(dayDir, ObjectNameTemplate.Sanitize(job.Name), ObjectNameTemplate.Sanitize(t.Key)), runId, ct);
 
-                // Per-table watermark is committed right away: a failure on a later table does not re-export this one
-                await repo.SaveExportTableStateAsync(job.ExportJobId, t.SchemaName, t.TableName, hi);
+                var entry = new
+                {
+                    table = t.Key, status = "Succeeded", rows = data.Rows, loadIdFrom = lo, loadIdTo = hi, columns = data.Columns,
+                    masked = data.Masked,
+                    files = data.Parts.Select(p => new { objectName = p.ObjectName, rows = p.Rows, bytes = p.Bytes })
+                };
+                // Per-table watermark is committed right away: a failure on a later table does not re-export this one.
+                // The manifest so far goes with it: if this run is interrupted, the next one uploads it (see UploadPendingManifestsAsync)
+                await repo.SaveExportTableStateAsync(job.ExportJobId, t.SchemaName, t.TableName, hi, !job.WriteManifest ? null
+                    : BuildManifest(job, runId, local, nowUtc, new
+                    {
+                        interrupted = true, tables = summary.Append(entry), totalRows = totalRows + data.Rows,
+                        totalFiles = totalFiles + data.Parts.Count, succeeded = ok + 1, failed, skipped
+                    }, manifestPrefix));
 
                 ok++;
                 totalRows += data.Rows; totalBytes += data.Bytes; totalFiles += data.Parts.Count;
                 privacyWarnings.AddRange(data.PrivacyWarnings);
                 objectNames.AddRange(data.Parts.Select(p => Store.Describe(p.ObjectName)));
-                summary.Add(new
-                {
-                    table = t.Key, status = "Succeeded", rows = data.Rows, loadIdFrom = lo, loadIdTo = hi, columns = data.Columns,
-                    masked = data.Masked,
-                    files = data.Parts.Select(p => new { objectName = p.ObjectName, rows = p.Rows, bytes = p.Bytes })
-                });
+                summary.Add(entry);
                 logger.LogInformation("Export {Name} / {Table}: {Rows:N0} rows, {Files} file(s) (LoadId {Lo}..{Hi}], read+CSV {Write:N2} s, upload {Upload:N2} s",
                     job.Name, t.Key, data.Rows, data.Parts.Count, lo, hi, data.WriteSec, data.UploadSec);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // a cancelled SQL command arrives as SqlException: the run was stopped, the table did not fail
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
             {
                 failed++;
                 errors.AppendLine($"{t.Key}: {ex.Message}");
@@ -276,9 +286,11 @@ public sealed class ExportRunner(
         {
             try
             {
-                await UploadManifestAsync(job, runId, local, nowUtc,
-                    new { tables = summary, totalRows, totalFiles, succeeded = ok, failed, skipped },
-                    ObjectNameTemplate.CommonPrefix(job.ObjectNameTemplate, job.Name, job.SourceDatabase, local), ct);
+                var manifest = BuildManifest(job, runId, local, nowUtc,
+                    new { tables = summary, totalRows, totalFiles, succeeded = ok, failed, skipped }, manifestPrefix);
+                await repo.SavePendingManifestAsync(manifest);   // the complete one replaces the partial one; kept if the upload fails
+                await UploadManifestAsync(manifest, ct);
+                await repo.ClearPendingManifestAsync(runId);
             }
             catch (Exception ex) { errors.AppendLine($"manifest: {ex.Message}"); failed++; }
         }
@@ -424,7 +436,24 @@ public sealed class ExportRunner(
         File.Delete(path);
     }
 
-    private async Task UploadManifestAsync(ExportJobDef job, long runId, DateTime local, DateTime nowUtc, object body, string prefix, CancellationToken ct)
+    /// <summary>
+    /// Uploads manifests that earlier runs of this job left behind. Their tables count as exported and are not sent again, so without
+    /// this step a reader that goes by the manifests would miss those rows. Runs under the job's lock, before anything is exported.
+    /// </summary>
+    private async Task UploadPendingManifestsAsync(ExportJobDef job, CancellationToken ct)
+    {
+        foreach (var m in await repo.GetPendingManifestsAsync(job.ExportJobId))
+        {
+            await UploadManifestAsync(m, ct);
+            await repo.ClearPendingManifestAsync(m.ExportRunId);
+            logger.LogWarning("Export {Name}: uploaded the manifest of run {RunId}, which ended before it could do so: {Object}",
+                job.Name, m.ExportRunId, Store.Describe(m.Name));
+        }
+    }
+
+    private Task UploadManifestAsync(PendingManifest m, CancellationToken ct) => Store.UploadTextAsync(m.Name, m.Json, "application/json", ct);
+
+    private static PendingManifest BuildManifest(ExportJobDef job, long runId, DateTime local, DateTime nowUtc, object body, string prefix)
     {
         var inv = CultureInfo.InvariantCulture;
         var name = $"{prefix}_manifests/{ObjectNameTemplate.Sanitize(job.Name)}_{local.ToString("yyyyMMdd_HHmmss", inv)}.json";
@@ -434,8 +463,7 @@ public sealed class ExportRunner(
             database = job.SourceDatabase, exportedAtUtc = nowUtc, runDateLocal = local.ToString("yyyy-MM-dd", inv),
             uploadedGzip = job.Gzip, delimiter = job.Delimiter, content = body
         };
-        await Store.UploadTextAsync(name,
-            JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }), "application/json", ct);
+        return new PendingManifest(runId, name, JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
     }
 
     private static async Task<SqlCommand> BuildCommandAsync(SqlConnection conn, ExportJobDef job, string schema, string? table,

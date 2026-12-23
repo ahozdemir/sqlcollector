@@ -359,6 +359,9 @@
         </tbody>
     </table>
     <p>Varsayılan şablon dosyaları tablo ve gün klasörlerine ayırır (<code>…/erp.Customers/dt=2026-11-21/…</code>); BigQuery bu yapıyı tanır.</p>
+    <p>Çalışmanın sonunda <code>…/_manifests/</code> klasörüne, yüklenen bütün dosyaları listeleyen bir özet (manifest) yazılır. <i>All tables</i> çalışması yarıda
+       kesilirse eksik manifesti işin bir sonraki çalışması en başta yükler (<code>"interrupted": true</code> işaretiyle); dosyaları manifeste göre okuyan
+       programlar hiçbir şey kaçırmaz.</p>
 </section>
 
 <section id="csv-format">

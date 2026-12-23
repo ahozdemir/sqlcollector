@@ -137,7 +137,8 @@ Plans for coming versions (lakehouse module, asking data with AI, lineage, predi
 - **CSV or Parquet** per job. CSV: RFC 4180 (delimiter, quoting, LF/CRLF, NULL value, UTF-8 BOM), plain or gzip upload.
   Parquet: typed columns (exact decimals up to 38 digits, timestamps, binary), Snappy/Zstd/Gzip, row groups – read directly by
   BigQuery, Spark, Databricks, pandas. Both split by max rows per file.
-- Object names with tokens `{Name} {Database} {Schema} {Table} {Date} {DateCompact} {Time} {Part}`; a run manifest per export;
+- Object names with tokens `{Name} {Database} {Schema} {Table} {Date} {DateCompact} {Time} {Part}`; a run manifest per export (after an
+  interrupted all-tables run the next run uploads it);
   multipart/resumable uploads with retries and size verification; a load still running is never exported half-done; the local
   archive is always gzip
 

@@ -260,6 +260,12 @@ CREATE TABLE etl.ExportRun
     ErrorMessage   nvarchar(max) NULL
 );
 GO
+/* All-tables exports: the run manifest is uploaded at the end, but the progress of a table is saved as soon as its files are
+   uploaded. The manifest so far is kept here together with that progress; if the run is interrupted (or the manifest cannot be
+   uploaded), the next run of the job uploads it. NULL = nothing left to upload. */
+IF COL_LENGTH(N'etl.ExportRun', N'PendingManifest') IS NULL
+    ALTER TABLE etl.ExportRun ADD PendingManifestName nvarchar(1000) NULL, PendingManifest nvarchar(max) NULL;
+GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ExportRun_Job' AND object_id = OBJECT_ID(N'etl.ExportRun'))
     CREATE INDEX IX_ExportRun_Job ON etl.ExportRun (ExportJobId, ExportRunId DESC) INCLUDE (Status, StartedAtUtc, FinishedAtUtc, RowsExported);
 GO

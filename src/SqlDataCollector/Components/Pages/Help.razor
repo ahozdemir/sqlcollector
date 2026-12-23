@@ -420,7 +420,9 @@
                 </tbody>
             </table>
             <p>Default for all tables: <code>exports/{Database}/{Schema}.{Table}/dt={Date}/{Table}_{DateCompact}_{Time}_{Part}.csv</code>.
-               The <code>dt=</code> folder works as a Hive/BigQuery partition. A run manifest is written to <code>…/_manifests/</code>.</p>
+               The <code>dt=</code> folder works as a Hive/BigQuery partition. A run manifest is written to <code>…/_manifests/</code>
+               at the end of the run and lists every uploaded file. If an all-tables run is interrupted, the next run of the job uploads the missing manifest
+               first (marked <code>"interrupted": true</code>), so programs that read by manifest miss nothing.</p>
         </section>
 
         <section id="csv-format">

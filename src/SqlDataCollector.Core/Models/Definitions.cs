@@ -210,6 +210,9 @@ public sealed record RunningLoad(long LoadRunId, int ExtractJobId, int TargetSer
 
 public sealed record RunningExport(long ExportRunId, int ExportJobId);
 
+/// <summary>Run manifest that still has to be uploaded (all-tables export that was interrupted or could not upload it).</summary>
+public sealed record PendingManifest(long ExportRunId, string Name, string Json);
+
 public sealed record CollectedTable(string SchemaName, string TableName)
 {
     public string Key => $"{SchemaName}.{TableName}";
