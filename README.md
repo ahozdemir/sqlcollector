@@ -82,6 +82,8 @@ Both shared variants may add an export Worker on the target SQL host (`deploy/sh
 How much data, how many source servers and which hardware: see the [sizing guide](deploy/sizing.md) (measured throughput,
 worksheet, S/M/L sizes and a pilot procedure).
 
+Plans for coming versions (lakehouse module, asking data with AI, lineage, predictions): see the [roadmap](docs/roadmap.md).
+
 ---
 
 ## 2. Features
