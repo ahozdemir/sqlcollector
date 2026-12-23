@@ -14,11 +14,11 @@ DWH, and tables other engines can read. A history of a few TB may be served well
 
 ### Planned design
 
-A separately installed package, **SqlHarbor Lakehouse**: one Linux machine running Docker, with two parts – our service (API,
+A separately installed package, **SqlHarbor Lakehouse**: one Linux machine running containers (Docker or Podman), with two parts – our service (API,
 DuckDB, job records) and SeaweedFS (Parquet files and Iceberg catalog).
 
 ```
-[SqlHarbor – Windows]                          [SqlHarbor Lakehouse – Linux, Docker]
+[SqlHarbor – Windows]                          [SqlHarbor Lakehouse – Linux, containers]
  collect → target SQL Server
  mask → Parquet (Zstd) ── S3 upload ────────►   storage: SeaweedFS, landing area + Iceberg tables
  "load complete" call ─── HTTPS ────────────►   lakehouse service (.NET + DuckDB): checks rows, adds them to the table
@@ -44,15 +44,27 @@ DuckDB, job records) and SeaweedFS (Parquet files and Iceberg catalog).
 
 One archive for the whole package, one command (`sudo ./install.sh`), no internet access needed:
 
-1. Checks CPU, memory, disk and Docker.
+1. Checks CPU, memory, disk and whether Docker or Podman is present.
 2. Asks for the data folder, the host name and the certificate (default: it creates one).
 3. Loads the images from the archive, generates all passwords and keys, and starts the services at boot.
 4. Shows the address, the certificate fingerprint and the pairing code.
 
 - **Update:** the same command with the new archive: backup, replace, health check, and back to the old version if that fails.
 - **Backup:** one command saves tables, catalog and job records at the same point in time.
+- **No difference for SqlHarbor:** it only knows the addresses of the API and the storage. How the machine is set up can change later.
 - **Windows servers:** a Linux virtual machine on Hyper-V or VMware. A ready-made machine image is possible later; its operating
   system updates would then be our task.
+
+| Way to run it | Fits | Planned |
+|---|---|---|
+| Docker | Ubuntu, Debian | First version |
+| Podman, same images | Red Hat, Rocky, Alma, Oracle Linux; no central service, can run without root | First version |
+| Directly on Linux (systemd services, rpm/deb package) | Organizations that do not allow containers | Only when needed: every distribution must be tested and we would write the way back to the old version ourselves |
+
+- **Podman differs in the setup only:** services start through systemd, the data folder needs the right SELinux label, and without root
+  low ports such as 443 need an extra setting. `install.sh` takes care of all three.
+- **The ML module always runs as a container:** AutoGluon depends on many Python packages in fixed versions.
+- **Kubernetes** is not part of the package; the images could run there, but nothing is planned for it.
 
 ### Connecting it to SqlHarbor
 
@@ -70,12 +82,41 @@ One archive for the whole package, one command (`sudo ./install.sh`), no interne
 
 - **Versions:** every load creates a new table version (Iceberg snapshot). Queries never see half a load, and earlier versions can
   be read until they expire.
-- **Rows are written twice,** once to the landing area and once to the table: the DuckDB documentation describes no way to add
-  existing Parquet files to an Iceberg table.
+- **Rows are written twice** on this path, once to the landing area and once to the table: the DuckDB documentation describes no way
+  to add existing Parquet files to an Iceberg table. For large loads there is a second path (next section).
 - **No double loads:** the run number is a column of the table and is checked before inserting. The job record and
   the Iceberg version cannot be written in one transaction.
 - **Raw is not current:** incremental exports bring several versions of the same row. A transform job builds the current state by
-  key. How deleted rows are passed on is still to be designed.
+  key. It reduces the source to the newest row per key first (`QUALIFY row_number() … = 1`): in DuckDB 2.0.1 a `MERGE` whose
+  source has several rows for one key gives a result that is not predictable. How deleted rows are passed on is still to be
+  designed.
+- **Load time always goes along:** exports leave out the technical columns by default; the lakehouse destination always sends
+  `_LoadId` and `_LoadedAt`. The prediction module needs them to know when a row arrived.
+
+### Large loads: straight into the table
+
+An Iceberg table is a set of Parquet files plus metadata that lists them. Finished files can therefore become part of a table by
+adding metadata only, without writing the rows again.
+
+| | Through the landing area (default) | Straight into the table |
+|---|---|---|
+| Steps | Upload, then DuckDB inserts the rows | Upload into the data folder of the table, check, then add metadata |
+| Rows written | Twice | Once |
+| Meant for | Daily loads: rows can be checked, sorted and adjusted on the way | Transfer of existing history and very large tables |
+| Extra tool | None | A small Python part with PyIceberg ([`add_files`](https://py.iceberg.apache.org/api/)); no .NET library is on Iceberg's own list |
+
+- **Half a load stays invisible here too:** files count only once the metadata is added. Files that were uploaded but never added must be
+  cleaned up by our service.
+- **SqlHarbor must write files that fit the table:** the same columns (run number included) and types, and one day per file, because the partition is read from the
+  statistics of the file. If the columns of the table have changed, the load goes through the landing area.
+- **Checks come first:** row count, types and checksum are verified before the metadata is added. Iceberg's
+  [Spark documentation](https://iceberg.apache.org/docs/latest/spark-procedures/) warns that the same function there does not check the schema.
+- **The files then belong to the table:** maintenance may replace or delete them.
+- **S3 stays the way in.** The storage is the lakehouse's own disk; a network share would send the same data over the same network, without
+  repeating failed parts. SeaweedFS keeps files in its own format, so files copied to its disk by hand are not seen. Its
+  [table buckets](https://github.com/seaweedfs/seaweedfs/wiki/S3-Table-Bucket) accept Parquet files below the `data/` folder of a table, followed by the
+  catalog update.
+- **Decided by the trial:** both paths are measured. If the second write turns out to be short, the extra tool is left out.
 
 ### Sending data: small files, sent as they are written
 
@@ -103,7 +144,7 @@ upload is confirmed. Disk use is then a few GB per running job, whatever the siz
 | A file cannot be sent | It is still on the local disk and is sent again with growing pauses; SQL Server is not read again |
 | Worker stops | Finished slices are skipped in the next run |
 | Destination down for long | Reading stops when the local buffer is full; the run fails and is repeated later |
-| Load incomplete | Never visible in the lakehouse; its files are removed after a waiting period |
+| Load incomplete | Never visible in the lakehouse, on both paths; its files are removed after a waiting period |
 | Damaged file | Size (exists today), checksum and row count are compared |
 
 ### How other tools read the data
@@ -130,11 +171,77 @@ upload is confirmed. Disk use is then a few GB per running job, whatever the siz
 
 Chosen per table; the catalog shows where the full history is.
 
+### Who decides, and where the SQL is written
+
+Most tables need no decision and no SQL. SqlHarbor builds the first two layers by itself; people only write SQL for the tables that
+reports or models really use.
+
+| Layer | Content | Created by | SQL |
+|---|---|---|---|
+| Raw | Every load, as it arrived | Automatic, for each table with a *Lakehouse* export | None |
+| Current | Newest row per key | Automatic; the key comes from the extract job if it has one, otherwise an Editor enters it | Generated |
+| Summary and report | Daily totals, joined tables, metrics | An Editor who knows the subject, when a report or a model needs it | Template or own SQL |
+| Feature | One row per customer (or product, order) and date | The Editor who owns the ML project | Template, can be edited |
+
+**Where:** a new page *Lakehouse → Transforms* in SqlHarbor. A transform is a name, one `SELECT`, the target table and the way it
+is refreshed. SqlHarbor stores it with its versions in `etl.*`; DuckDB runs it on the lakehouse machine.
+
+1. **Start** from a template (current state, daily summary, features) or an empty SQL editor. The chat may fill in a template; it does not
+   write SQL for transforms.
+2. **Preview** on a few days of data: rows, columns, run time and, for a changed transform, the difference to the current result.
+3. **Refresh:** everything, only new days, or by key. The order of the transforms is read from the tables their SQL uses, and they run
+   after the loads they depend on.
+4. **Release:** drafts write to a separate schema that only their author's team sees. A table that others use is released by its owner.
+5. **Checks after every run:** the key is unique, required columns are filled, the row count is plausible. If a check fails, the
+   previous version of the table stays in use.
+
+- **Every shared table has an owner,** a person or a group, shown in the catalog with a description. Without an owner it cannot be released.
+- **The existing roles apply:** Viewers read, Editors write transforms for the databases they have rights to, Admins set
+  limits and see everything. A transform can only read tables its author may read, and its result is not open to more people than its sources
+  unless an Admin allows it.
+- **SqlHarbor suggests, people decide:** tables that are often queried slowly get a suggestion for a daily summary; summaries nobody has
+  read for months get a suggestion to stop them.
+- **One definition per metric:** "revenue" is defined once (business definitions, step A below) and used by transforms, reports and the chat.
+- **Version control:** transforms are part of the job export and import, so they can be kept in Git and moved from test to production.
+
+### Templates by data shape, not by industry
+
+SqlHarbor cannot know whether a database belongs to a web shop, an accounting department or a factory, and it does not need to. Tables of
+very different industries have the same few shapes, so templates belong to a shape.
+
+| Shape | Web shop | Accounting | Sensors (IoT) | Template |
+|---|---|---|---|---|
+| Event: rows are added | Order, click | Journal line | Alarm | Count and sum per day, days since the last event |
+| State: rows change | Customer, product | Chart of accounts | Device | Current state, history of changes |
+| Balance: a picture per day | Stock | Account balance | Tank level | Value at the end of the day, change |
+| Measurement: frequent, at intervals | Site traffic | Exchange rate | Temperature, vibration | Average, smallest and largest value per hour, gaps |
+| Process: moves through steps | Order, shipped, delivered | Invoice, payment | Fault, repair | Time between steps, open items |
+
+- **Suggested from what is already known:** keys, date columns, relationships between tables, whether rows are added or changed, and the time between
+  rows. The user confirms: "This looks like an event table. Correct?"
+- **How a number may be summed up** is marked once per column, because a wrong sum gives a wrong result without an error:
+
+| Kind of number | Example | Rule |
+|---|---|---|
+| Amount | Sales, quantity | Sum |
+| Level | Stock, balance | Last value; never summed over days |
+| Reading | Temperature, exchange rate, price | Average, smallest, largest |
+| Counter | Electricity meter | Difference between two readings; a reset to zero is handled separately |
+| Signed amount | Debit and credit | Sum with the sign taken from its column |
+
+- **Units and currencies:** a sum over different currencies or units is refused until a conversion or a grouping is chosen.
+- **SqlHarbor suggests, someone who knows the data confirms,** and only for tables that are used. A column that is not confirmed is left out of generated
+  summaries and features. A language model can improve the suggestion from column names; it needs no rows for that.
+- **Industry knowledge stays with the customer:** margin, tax or machine efficiency are added as own SQL or as business definitions.
+- **Ready-made packages** (sales, finance, sensors) are possible later. First, real customer data must show whether the five shapes are enough.
+- **Limit for sensors:** devices that send thousands of values per second should not go through SQL Server. This path is for data that is
+  already there and may be 5–15 minutes old.
+
 ### Metadata: two places, one key
 
 | Information | Kept in |
 |---|---|
-| Connection, export-to-table mapping (keys, append or replace), transform SQL, schedules, permissions, business definitions | SqlHarbor (`etl.*`) |
+| Connection, export-to-table mapping (keys, append or replace), transform SQL, shape of a table and kind of its numbers, schedules, permissions, business definitions | SqlHarbor (`etl.*`) |
 | Tables, columns, versions and their files | Iceberg catalog |
 | Loads, files received, state of transform and maintenance jobs | SQLite file of the lakehouse service; a summary goes to SqlHarbor |
 
@@ -175,10 +282,40 @@ Sizes are Parquet on the lakehouse. The limits are estimates, to be checked in t
 
 | Phase | Content |
 |---|---|
-| Trial | `lake` profile in `docker/compose.yml`: one table from export to Iceberg to a DuckDB query, on SeaweedFS. Measure Parquet size on real tables, load time and query time |
+| Trial | `lake` profile in `docker/compose.yml`: one table from export to Iceberg to a DuckDB query, on SeaweedFS. Measure Parquet size on real tables, load time and query time. Compare inserting with DuckDB and adding files by metadata. Start the same images once with Podman |
 | 1 | Package and pairing, *Lakehouse* destination, *Lakehouse* menu with catalog (tables, partitions, versions) and SQL editor |
-| 2 | *Transform jobs* (DuckDB SQL) on the existing schedules and *After other jobs* dependencies; current state from raw tables; report tables loaded into SQL Server for BI |
-| 3 | Maintenance (compacting small files, expiring versions), transfer of existing history, and optional Trino for BI tools on the full history |
+| 2 | *Transforms* page and jobs (DuckDB SQL) with preview, owner, checks and templates by data shape, on the existing schedules and *After other jobs* dependencies; current state from raw tables; report tables loaded into SQL Server for BI |
+| 3 | Maintenance (compacting small files with DuckDB, expiring versions), transfer of existing history, and optional Trino for BI tools on the full history |
+
+### What DuckDB 2.0 brings
+
+Planned version: **2.0.1** (20 November 2026), first patch of the 2.0 LTS line. Community support for 2.0 runs until October 2027,
+so one engine upgrade per year is part of the module.
+
+| New in 2.0 | How we use it |
+|---|---|
+| Asynchronous reading of Parquet from S3 storage | Works without a setting. In DuckDB's [own test](https://duckdb.org/2026/07/31/asynchronous-io.html) one query on a 22 GB file on Amazon S3 went from 8.2 to 2.8 s with 64 vCPUs and 25 Gbit/s; on a local SSD the gain was smaller (1.3 to 0.9 s). Measure on SeaweedFS |
+| `iceberg_rewrite_data_files` | [Compaction](https://duckdb.org/docs/2.0/core_extensions/iceberg/iceberg_functions.html) as our own job: joins small files and applies pending deletes. SeaweedFS compaction then stays off, so that it does not run twice |
+| `max_execution_time`, `operator_memory_limit` | Time limit per query and memory limit per connection for the SQL editor and the chat. The memory limit covers sorts and hash tables, not everything |
+| `extension_directories` | Extensions ship in the image; automatic download is switched off |
+| [Agent mode](https://duckdb.org/2026/10/09/agent-mode.html) of the command line | Diagnosis on the lakehouse machine, and a model for what our chat tools return (see *Rules for the chat*) |
+| VARIANT columns | JSON columns from the sources keep their structure; useful once such tables are collected. Check first that Trino and Spark can read them |
+
+- **At least 2.0.1, not 2.0.0:** it fixes a way around the file access lock (`enable_external_access=false`), window functions that
+  hang at the memory limit, large `GROUP BY` with `arg_max` or `quantile_cont` running out of memory, and
+  [wrong results](https://duckdb.org/2026/11/20/announcing-duckdb-201.html).
+- **.NET package:** [DuckDB.NET](https://www.nuget.org/packages/DuckDB.NET.Data.Full) 2.0.1 (13 December 2026, MIT) contains DuckDB 2.0.1
+  and supports .NET 10. DuckDB lists it as a secondary client, without community support; it came 23 days after the engine, which
+  also applies to security fixes. To be checked in the trial: cancelling a running query, and the native libraries for Linux.
+- **Still missing in the documentation:** expiring old versions, removing orphan files, adding existing Parquet files to a table, and
+  reading only the changes between two versions. The first two are planned with SeaweedFS's
+  maintenance; whether it can run them without its own compaction is to be checked.
+- **SeaweedFS** is a [documented catalog](https://duckdb.org/docs/2.0/core_extensions/iceberg/catalogs.html) for reading, creating tables
+  and inserting. Updates, `MERGE` and compaction are not mentioned there and must be tried.
+- **Locking down user queries:** allowed folders, external access off, configuration locked, in this order. DuckDB
+  [does not call this a sandbox](https://duckdb.org/docs/2.0/operations_manual/securing_duckdb/overview.html); container limits come on top.
+- **Not used for now:** the Quack server protocol (our API checks permissions and writes the audit log), triggers (transform jobs do this),
+  and the GPU extension Sirius (no measured gains found; it silently uses the CPU when no driver is found).
 
 ### Decided
 
@@ -192,7 +329,11 @@ Spark and Trino are of unknown maturity.
 |---|---|---|
 | Storage and catalog in the package | **SeaweedFS** (Apache 2.0, S3 and Iceberg catalog in one) or separate parts such as Garage with Lakekeeper | SeaweedFS, if the trial goes well |
 | How SeaweedFS runs | Its all-in-one mode, or separate processes in the same package | To be checked: is the all-in-one mode meant for production? |
+| Large loads | Insert again with DuckDB, or add the files by metadata with PyIceberg | Metadata for history and very large tables, if the trial shows a clear gain |
+| Main platform for tests | Ubuntu with Docker, or the Red Hat family with Podman | The one the first installation uses; the other is tested before each release |
 | Rights of other systems | Read-only keys per system for all tables, or per table | Per table, if the catalog supports it; to be checked |
+| Data shapes | Are five shapes and five kinds of numbers enough? | To be tested on tables of a real customer before the templates are built |
+| Release of shared tables | The owner alone, or a second person as well | Second person as a setting, off by default |
 | Deleted rows | Pass on deletes from Change Tracking, or compare keys at intervals | To be designed |
 
 ### Known constraints
@@ -202,8 +343,9 @@ Spark and Trino are of unknown maturity.
   twice on the same table at once. Without identity settings the catalog allows anonymous access, so our setup must configure them.
 - **MinIO is not an option for the package:** its [community repository](https://github.com/minio/minio) was archived in April 2026.
 - **DuckDB on Iceberg:** updates and deletes write separate delete files (merge-on-read), so regular compaction matters.
-- **No internet access:** DuckDB downloads its extensions at run time; the image must contain them.
-- **Memory:** heavy queries share one DuckDB process; memory limits per query and a queue for long jobs are required.
+- **No internet access:** DuckDB downloads its extensions at run time; the image must contain them, in the version built for
+  exactly this DuckDB version.
+- **Memory:** heavy queries share one DuckDB process; the limits above and a queue for long jobs are required.
 
 These facts were read from product documentation in December 2026; none of this was tried yet.
 
@@ -224,7 +366,7 @@ document about 68 %, with no significant difference between models. Lineage does
 | B. Lineage | Table level from the existing metadata (sources, targets, column lists, dependencies, masking rules, exported files); column level by parsing SQL queries and transforms; emitted as [OpenLineage](https://github.com/OpenLineage/OpenLineage) events so a catalog can read it | Yes |
 | C. Test set | 50–100 real questions with known answers; run on every change of model, prompt or definitions | Yes |
 | D. Chat | The model may only call our tools: find a definition, run a query, show lineage. Every answer shows its SQL, source and data date; without a matching definition it says so instead of guessing | – |
-| E. Charts and downloads | Interactive charts and downloads from chat and SQL editor results; saved charts on dashboards (below) | Yes, from the SQL editor |
+| E. Charts and downloads | *Explore* with drag and drop, interactive charts and downloads from chat and SQL editor results; saved charts on dashboards (below) | Yes, with *Explore* and the SQL editor |
 
 ### Rules for the chat
 
@@ -232,10 +374,28 @@ document about 68 %, with no significant difference between models. Lineage does
 - Read-only DuckDB session without file system or settings access, with row, time and memory limits.
 - Text found in the data is data, never an instruction to the model.
 - Every question, generated SQL and result size goes to the audit log.
+- **Tool results are short,** modelled on DuckDB's agent mode: column names with types, a compact table, the first and last rows of
+  a long result, the total row count, a checksum and errors as JSON (`errors_as_json`). The mode itself exists only in the command line, so
+  our service builds this output. In DuckDB's test the output the model read shrank by 59 %, but total cost and time did not visibly
+  change; the benefit is a clearer answer for the model and a hard limit on the rows it can see. Whether rows are sent at all is an open
+  decision (below).
 - The model sits behind an interface: a cloud model or one running in the organization, compared on the same test set.
 
 ### Charts and downloads
 
+Nobody has to install Python or an editor, or write SQL, to see a chart:
+
+| Way | For |
+|---|---|
+| Ask in the chat: "monthly sales by region" | Everyone, needs a language model |
+| *Explore* on a table in the catalog: drag columns onto the axes | Everyone, works without a language model |
+| Chart from a result in the SQL editor | People who write SQL |
+| Power BI, Tableau, Excel on the report tables in SQL Server | People who already use these tools |
+
+- **Explore** embeds a ready component. Candidate: [Graphic Walker](https://github.com/Kanaries/graphic-walker) (Apache 2.0, drag and drop).
+  DuckDB calculates on the lakehouse machine and only the summarized result goes to the browser. The confirmed kind of each number
+  (*Templates by data shape*) sets the default: last value for stock, sum for sales.
+- **Same rules as the SQL editor:** permissions, masking, time and row limits, audit log.
 - **The model describes a chart, SqlHarbor draws it.** It returns a chart specification (type, axes, grouping), never code that
   runs in the browser. Column names and types are enough for that, so rows need not reach the model.
 - **Interaction does not use the model.** Filtering, zooming and drilling down query DuckDB directly.
@@ -245,6 +405,17 @@ document about 68 %, with no significant difference between models. Lineage does
   notification or straight to a destination; a recurring download becomes a scheduled export.
 - **Same protection as exports:** masking rules, the export guard and the audit log apply to every download. Otherwise the
   chat would be a way around them.
+
+**Ready-made BI tools were looked at** and are not part of the package. Connected directly to the lakehouse they would go around SqlHarbor's
+permissions and audit log and bring their own user management, and none of the pages read mentions Iceberg REST catalogs. Organizations that
+use one can connect it to the report tables in SQL Server.
+
+| Tool | Charts without code | Notes |
+|---|---|---|
+| [Metabase](https://github.com/motherduckdb/metabase_duckdb_driver) | Yes | DuckDB driver supports 2.x, maintained by MotherDuck; the open source edition is AGPL |
+| [Apache Superset](https://github.com/apache/superset) | Yes | Apache 2.0; lists DuckDB as supported, details could not be read |
+| [Rill](https://github.com/rilldata/rill), [Evidence](https://github.com/evidence-dev/evidence) | No, defined in code | For technical teams |
+| [DuckDB UI](https://duckdb.org/docs/2.0/core_extensions/ui.html) | Not mentioned in its documentation | Loads its page from the internet by default; one local user |
 
 ### Freshness: 5–15 minutes
 
@@ -278,6 +449,7 @@ Product facts were read from documentation and search results in December 2026; 
 
 | Decision | Options | Leaning |
 |---|---|---|
+| Component for *Explore* | Graphic Walker, or a simpler own screen with Vega-Lite | Graphic Walker, if the trial shows that it leaves the calculation to our service and fits into the Blazor pages |
 | What reaches the model | Schema and definitions only, or query results too (needed to explain a result) | Schema and definitions first; results only with security approval |
 | First trial | BigQuery with 3–5 tables and 50 questions, or directly our own module | BigQuery if the data may go there |
 
@@ -293,11 +465,12 @@ without it, SqlHarbor exports the needed tables to Parquet once. The module does
 | Step | Content |
 |---|---|
 | 1. Select | *Machine learning* button on a table or query result: the column to predict, and the time column if there is one |
-| 2. Check | The type of problem is suggested (class, number, time series) and a readiness score is shown (below) |
-| 3. Train | Runs in the ML container with a time and memory limit; SqlHarbor shows the progress |
-| 4. Compare | Score on the most recent period, next to a simple baseline; most influential columns |
-| 5. Approve | An Editor releases the model; every version keeps its training data range, settings and score |
-| 6. Predict | A scheduled job writes predictions with model version and date; actual values are compared later, and a drop in quality raises an alert |
+| 2. Features | DuckDB builds columns from related tables; the user picks from the suggestions (below) |
+| 3. Check | The type of problem is suggested (class, number, time series) and a readiness score is shown (below) |
+| 4. Train | Runs in the ML container with a time and memory limit; SqlHarbor shows the progress |
+| 5. Compare | Score on the most recent period, next to a simple baseline; most influential columns |
+| 6. Approve | An Editor releases the model; every version keeps its training data range, settings and score |
+| 7. Predict | A scheduled job writes predictions with model version and date, or a REST service answers applications that need a prediction at once; actual values are compared later, and a drop in quality raises an alert |
 
 ### Planned design
 
@@ -305,7 +478,7 @@ without it, SqlHarbor exports the needed tables to Parquet once. The module does
   itself and covers tables and time series. Current version 1.6.4 (16 December 2026), Apache 2.0, Python 3.10–3.13; the
   version is pinned in the image.
 - **ML container behind an API.** The container does machine learning only; SqlHarbor calls it over HTTPS. It can be updated,
-  moved (Docker, Kubernetes, a GPU machine) or replaced by another engine without changing SqlHarbor. It never runs on the
+  moved (Docker, Podman, Kubernetes, a GPU machine) or replaced by another engine without changing SqlHarbor. It never runs on the
   collection server. Scheduling, permissions, history and alerts stay in SqlHarbor.
 - **Data goes by reference, not through the API.** The container gets a list of the feature table's Parquet files with a
   short-lived read permission. Masking for exported files applies.
@@ -348,6 +521,73 @@ Lakehouse (Iceberg/Parquet) → DuckDB: feature table → ML container: train �
   the model is in use. Without the lakehouse, a fixed Parquet copy takes its place.
 - **Scores go to two places:** SQL Server for reports and applications, the lakehouse for the full history that monitoring compares
   with actual results.
+
+### Building the features with DuckDB
+
+AutoGluon chooses and tunes models, but it sees only the table it gets. "Orders in the last 28 days" or "days since the last
+return" must be built from several tables first, and that often decides more than the choice of model.
+
+| DuckDB feature | Use |
+|---|---|
+| [`ASOF JOIN`](https://duckdb.org/docs/2.0/guides/sql_features/asof_join.html) | Adds the price, segment or limit that was valid on that date |
+| Window functions over a date range | Sums and averages of the last 7, 28 and 90 days, the same week last year, trend |
+| `FILTER`, `PIVOT`, `arg_max` | Many rows of history become one row per customer: shares by category, last transaction |
+| `SUMMARIZE`, `corr`, `entropy`, samples | Readiness score: empty and constant columns, and columns that give the answer away |
+| Iceberg versions (`AT (VERSION => …)`) | Train again on exactly the same data; compare old and new model fairly |
+| Working on disk when memory is full | Long histories without sampling. `string_agg` and aggregates with their own `ORDER BY` still need memory |
+
+```sql
+SELECT s.customer_id, s.day, h.segment,
+       sum(s.amount) OVER (PARTITION BY s.customer_id ORDER BY s.day
+         RANGE BETWEEN INTERVAL 28 DAYS PRECEDING AND INTERVAL 1 DAY PRECEDING) AS amount_28d
+FROM daily_sales s
+ASOF LEFT JOIN segment_history h ON s.customer_id = h.customer_id AND s.day > h.valid_from;
+```
+
+- **Feature templates** follow the shape of each table and the confirmed kind of each number (*Templates by data shape*): the user picks the main table, related tables, key and date column; SqlHarbor writes the SQL (sum, count,
+  average for 7, 28 and 90 days, days since the last event). The SQL stays visible and can be edited.
+- **Several cut-off dates:** one row per customer and month end instead of one per customer, so the model sees different periods. Rows of the
+  same customer are related, therefore the test is still the latest period.
+- **Arrival time counts, not only the event date.** A row dated 1 March that was loaded on 5 March was not known on 2 March. Features use
+  only rows whose `_LoadedAt` is before the cut-off. This is known only for data SqlHarbor has collected itself: for rows from the first
+  full load, and for tables that are replaced on every run, the original arrival time is lost.
+- **Selection before training:** weak columns are dropped in DuckDB, using the training period only. Too many features raise the risk of a good
+  score by chance; the baseline and the final test period (*Rules*) stay the safeguard.
+- **Repeatable samples:** a DuckDB seed gives the same sample only with one thread, and `hash()` may change between versions. The
+  split into training and test rows is therefore saved as a column.
+- **Drift check** (second step): every night the distribution of new data is compared with the training data, which can warn before
+  actual results arrive.
+- **Similar items** (later): `NEAREST` joins, new in 2.0, find the most similar customers or products from embeddings.
+
+**Fast, because the same data is not read again.** Most of the gain comes from the first three points, which need no new DuckDB version:
+
+| Step | How |
+|---|---|
+| Features | From a **daily summary table**, not from raw rows: billions of rows become a much smaller table |
+| Nightly refresh | Only the days touched by the last loads (`_LoadId`) are calculated again, late rows included |
+| Repeated trials | The feature table is saved once as an Iceberg table; every training reads that |
+| Opening a table | Row counts, smallest and largest values come from the Parquet and Iceberg metadata, without reading the rows |
+| Searching by date or customer | Files are written sorted by date and key, so blocks that do not match are skipped |
+| Reading from storage | Asynchronous reading in 2.0 (*What DuckDB 2.0 brings*) |
+
+- **The summary keeps the load day next to the event day.** Otherwise it would hide when a row arrived and break the arrival time rule. This
+  works for rows that are only added; tables whose rows change need their earlier versions and are calculated from raw.
+- **Not everything can be summed up from days:** sums, counts and largest values can; medians and the number of different customers
+  cannot and need the raw rows.
+- **The baseline is one SQL query** (e.g. the median per carrier), so the bar a model must beat is known before training.
+- **Results are checked in DuckDB:** predictions are joined with actual values every night, with the error per region or product.
+- **Samples take whole customers with their full history,** never single rows; otherwise "the last 28 days" would be wrong.
+- **Training itself does not get faster.** AutoGluon, the number of rows and the hardware decide that; DuckDB helps with a smaller table,
+  fewer columns and fewer useless trainings.
+
+**Python package.** DuckDB 2.0 moved its Python package from pybind11 to nanobind: results are read while the query runs, and exports to
+Arrow took 0.24 and to pandas 0.43 of the earlier time in its [own benchmark](https://github.com/duckdb/duckdb-python/releases/tag/v2.0.0).
+It needs Python 3.11 or newer; with AutoGluon 1.6.4 that leaves 3.11–3.13. This does not change the design: the ML container reads finished
+Parquet files and needs no DuckDB, and our service uses the .NET package. It helps in two places: notebooks of data
+scientists, and scoring tables that do not fit into memory, read in blocks with `to_arrow_reader()`, if plain Parquet reading proves too slow.
+
+First version: `ASOF JOIN`, date windows, templates, the arrival time rule, the daily summary and the saved feature table. The DuckDB facts were checked in its 2.0 documentation and
+release notes in December 2026; nothing was run.
 
 ### Readiness score before training
 
@@ -407,7 +647,7 @@ comparison.
 | Every night | Predictions are written; once the actual values arrive, the error is measured per model version and per group |
 | Weekly, or when the error grows past a threshold | Quick renewal: the approved model is trained again with its settings, the new rows added |
 | Monthly | Full training, model selection included |
-| Every time | The new and the current model are scored on the latest weeks, which neither was trained on. If the new one is better, it is offered for approval (step 5); otherwise the current model stays |
+| Every time | The new and the current model are scored on the latest weeks, which neither was trained on. If the new one is better, it is offered for approval (step 6); otherwise the current model stays |
 
 - The intervals are a starting point; the trial shows how fast the data changes.
 - Every renewal is a new version with its data range, settings and score; the previous version is kept and can be restored.
