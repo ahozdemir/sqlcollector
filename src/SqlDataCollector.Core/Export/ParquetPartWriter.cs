@@ -90,7 +90,7 @@ public sealed class ParquetPartWriter : IExportPartWriter
     {
         _directory = directory;
         _baseName = baseName;
-        _options = new ParquetOptions { CompressionMethod = compression, UseBigDecimal = true };
+        _options = CreateOptions(compression);
         _maxRowsPerFile = maxRowsPerFile is > 0 ? maxRowsPerFile : null;
         _rowGroupSize = Math.Clamp(rowGroupSize, 1_000, 1_000_000);
         _masks = masks ?? new ColumnMask?[reader.FieldCount];
@@ -101,6 +101,16 @@ public sealed class ParquetPartWriter : IExportPartWriter
         _schema = new ParquetSchema(_columns.Select(c => (Field)c.Field));
         Directory.CreateDirectory(directory);
     }
+
+    /// <summary>
+    /// Parquet.Net defaults to SmallestSize, the slowest level of Zstd and Gzip: many times the CPU time for slightly smaller files.
+    /// </summary>
+    public static ParquetOptions CreateOptions(CompressionMethod compression) => new()
+    {
+        CompressionMethod = compression,
+        CompressionLevel = System.IO.Compression.CompressionLevel.Optimal,
+        UseBigDecimal = true
+    };
 
     public async ValueTask WriteRowAsync(SqlDataReader reader, CancellationToken ct)
     {

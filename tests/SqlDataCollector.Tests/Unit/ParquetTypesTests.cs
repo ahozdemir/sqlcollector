@@ -47,6 +47,19 @@ public class ParquetTypesTests
     }
 
     [Theory]
+    [InlineData(Parquet.CompressionMethod.Zstd)]
+    [InlineData(Parquet.CompressionMethod.Gzip)]
+    [InlineData(Parquet.CompressionMethod.Snappy)]
+    [InlineData(Parquet.CompressionMethod.None)]
+    public void Options_DoNotUseTheSlowDefaultLevel(Parquet.CompressionMethod method)
+    {
+        var options = ParquetPartWriter.CreateOptions(method);
+        Assert.Equal(method, options.CompressionMethod);
+        Assert.Equal(System.IO.Compression.CompressionLevel.Optimal, options.CompressionLevel);
+        Assert.True(options.UseBigDecimal);
+    }
+
+    [Theory]
     [InlineData("exports/a/t_0001.csv", ExportFileFormat.Parquet, false, "exports/a/t_0001.parquet")]
     [InlineData("exports/a/t_0001.csv.gz", ExportFileFormat.Parquet, true, "exports/a/t_0001.parquet")]
     [InlineData("exports/a/t_0001", ExportFileFormat.Parquet, false, "exports/a/t_0001.parquet")]
