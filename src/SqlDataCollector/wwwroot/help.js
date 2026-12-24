@@ -11,10 +11,22 @@ window.sdcHelp = {
     setLanguage: function (lang) {
         try { localStorage.setItem('sdc-help-lang', lang); } catch (e) { /* storage blocked */ }
     },
-    // the topic in the address (#topic) exists in both languages: scroll to it again after switching
+    // the topic in the address (#topic) exists in both languages: scroll to it after opening the page and after switching.
+    // The page moves once more while it opens (Blazor focuses the title, pictures get their height): keep the place until
+    // it is quiet or the reader does something. "instant": a smooth way over the whole page would be interrupted by that.
     scrollToHash: function () {
         if (!location.hash) return;
         var el = document.getElementById(decodeURIComponent(location.hash.substring(1)));
-        if (el) el.scrollIntoView();
+        if (!el) return;
+        var go = function () { el.scrollIntoView({ behavior: 'instant' }); };
+        var input = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+        var stop = function () {
+            window.removeEventListener('scroll', go);
+            input.forEach(function (e) { window.removeEventListener(e, stop); });
+        };
+        window.addEventListener('scroll', go);
+        input.forEach(function (e) { window.addEventListener(e, stop, { passive: true }); });
+        setTimeout(stop, 1500);
+        go();
     }
 };

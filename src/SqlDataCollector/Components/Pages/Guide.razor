@@ -93,6 +93,7 @@
         {
             var lang = await JS.InvokeAsync<string>("sdcHelp.getLanguage");
             if (lang == "tr") { tr = true; scrollPending = true; StateHasChanged(); }
+            else await JS.InvokeVoidAsync("sdcHelp.scrollToHash");   // the first drawing loses the place the browser had found
         }
         else if (scrollPending)
         {
