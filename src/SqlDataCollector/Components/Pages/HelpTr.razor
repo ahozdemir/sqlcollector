@@ -177,6 +177,9 @@
     <h2>Hedef tablo ve şema kuralı</h2>
     <p><b>Target schema</b> kaynak veritabanı adından otomatik dolar (<code>ERP</code> → <code>erp</code>). Her kaynağın ayrı şemada durması, farklı kaynaklardaki aynı adlı tabloların
        çakışmasını önler (<code>ERP.dbo.Customers</code> ile <code>CRM.dbo.Customers</code>).</p>
+    <p><b>Aynı adlı veritabanı birden çok sunucuda varsa</b> (örneğin her şubede bir <code>ERP</code>): ilk sunucu <code>erp</code> şemasını alır, sonrakinde sunucu adı eklenir
+       (<code>ankara_erp</code>); job adı kullanılıyorsa ona da eklenir. Export klasörleri şemayı izlediği için onlar da ayrı kalır. Mevcut job'ların şeması değişmez.
+       Başka bir kaynağın doldurduğu bir tabloyu seçerseniz ekran bunu söyler; bütün kaynakların tek tabloda toplanmasını istiyorsanız yine de kaydedebilirsiniz.</p>
     <p><b>Check target</b> kaydetmeden önce kaynak ile hedef tabloyu karşılaştırır: tablo yoksa ilk çalıştırmada oluşturulur, varsa farklar tek tek listelenir.</p>
     <table class="table table-sm table-bordered bg-white">
         <thead class="table-light"><tr><th>Kural</th><th>Davranış</th></tr></thead>

@@ -164,6 +164,9 @@
                until you type your own. One schema per source avoids collisions between tables with the same name in different sources
                (<code>ERP.dbo.Customers</code> and <code>CRM.dbo.Customers</code>), keeps export folders readable and lets you grant and export per source.
                <code>dbo</code> works too; collector tables only ever touch tables with <code>_LoadId</code>.</p>
+            <p><b>The same database name on several servers</b> (e.g. one <code>ERP</code> per branch): the first server gets <code>erp</code>; for the next one the server name is added
+               (<code>ankara_erp</code>), and to the job name too if it is taken. Export folders follow the schema, so they stay apart as well. Existing jobs keep their schema.
+               If you choose a table that another source already fills, the page says so; you can still save when all sources belong in one table.</p>
             <p><b>Check target</b> compares the source columns with the target table before you save:</p>
             <ul>
                 <li><i>Table does not exist</i> → it is created on the first run (with technical columns and indexes).</li>

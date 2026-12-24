@@ -110,6 +110,8 @@ Plans for coming versions (lakehouse module, asking data with AI, lineage, predi
 - **Schema policy**: *Strict* (create if missing; an existing table must match exactly, otherwise fail with a diff) or
   *Evolve* (add columns, widen text/binary columns); **Check target** compares source and target column by column before saving
 - New jobs get the target schema from the source database name (`ERP` → `erp`) – one schema per source avoids collisions
+  When another server has a database of the same name (one ERP per branch), the server name is added (`ankara_erp`), also to a
+  job name that is taken; a table that another source already fills is pointed out before saving
 - Technical columns on every target table: `_LoadId`, `_LoadedAt`, `_ExtractJobId`, `_SourceServer`; failed loads are rolled
   back, loads interrupted by a crash are cleaned up by the next sync; decimal(38,x) is transferred exactly (`SqlDecimal`)
 

@@ -187,6 +187,7 @@
                     <label class="form-label small">Target schema</label>
                     <input class="form-control form-control-sm mono" list="schemas" @bind="job.TargetSchema" @bind:after="() => schemaTouched = true" />
                     <datalist id="schemas">@foreach (var s in targetSchemas) { <option value="@s" /> }</datalist>
+                    @if (ServerInSchema) { <div class="form-text">With the server name, because another server has a database named @job.SourceDatabase.</div> }
                 </div>
                 @if (MultiTable)
                 {
@@ -206,6 +207,7 @@
                                         <td class="mono">@job.TargetSchema.@target</td>
                                         <td>
                                             @if (duplicate) { <span class="sdc-status err">same name twice</span> }
+                                            else if (Sharing(target) is { Count: > 0 } shared) { <span class="sdc-status warn" title="@SharedText(target, shared)">shared with @SourcesOf(shared)</span> }
                                             else if (exists) { <span class="sdc-status warn">exists – @(job.SchemaPolicy == SchemaPolicy.Strict ? "must match" : "evolved")</span> }
                                             else { <span class="sdc-status neutral">new table</span> }
                                         </td>
@@ -227,6 +229,7 @@
                     <div class="col-md-8">
                         <label class="form-label small">Target table</label>
                         <input class="form-control form-control-sm mono" @bind="job.TargetTable" />
+                        @if (Sharing(job.TargetTable) is { Count: > 0 } shared) { <div class="form-text text-warning-emphasis">@SharedText(job.TargetTable, shared)</div> }
                     </div>
                 }
                 <div class="col-md-6">
@@ -535,6 +538,23 @@
         storageTouched = true;
     }
     private bool schemaTouched;
+
+    // ---------------- names (one schema per source) ----------------
+    private IReadOnlyList<ExtractJobDef> allJobs = [];
+    private string SourceServerName => sourceServers.FirstOrDefault(s => s.SqlServerId == job.SourceServerId)?.Name ?? "";
+    private bool ServerInSchema => IsNew && !schemaTouched && !string.IsNullOrEmpty(job.SourceDatabase) && job.TargetSchema != TargetTableManager.SuggestSchema(job.SourceDatabase);
+
+    /// <summary>New jobs: one schema per source by default (ERP -> erp, or ankara_erp when another server has an ERP too), unless the user typed one.</summary>
+    private void SuggestSchema()
+    {
+        if (IsNew && !schemaTouched && !string.IsNullOrEmpty(job.SourceDatabase))
+            job.TargetSchema = SourceNames.Schema(job.SourceServerId, SourceServerName, job.SourceDatabase, job.TargetServerId, job.TargetDatabase, allJobs);
+    }
+
+    private List<ExtractJobDef> Sharing(string table) => string.IsNullOrWhiteSpace(table) || string.IsNullOrEmpty(job.TargetDatabase) ? [] : SourceNames.SharingTable(job, table.Trim(), allJobs);
+    private static string SourcesOf(List<ExtractJobDef> jobs) => string.Join(", ", jobs.Select(j => $"{j.SourceServerName} / {j.SourceDatabase}").Distinct());
+    private string SharedText(string table, List<ExtractJobDef> jobs) =>
+        $"{job.TargetSchema}.{table} is also filled from {SourcesOf(jobs)}. The rows of all sources end up in one table; only _SourceServer and _ExtractJobId tell them apart. Choose another schema to keep them separate.";
     private RetentionPolicy? policy;
     private bool isAdmin;
     private int? originalRetention;
@@ -653,6 +673,7 @@
             targetServers = (await Access.AllowedServersAsync("Target")).ToList();
             policy = await SettingsService.GetRetentionPolicyAsync();
             isAdmin = await Access.IsAdminAsync();
+            allJobs = await Repo.GetExtractJobsAsync();
 
             if (IsNew)
             {
@@ -719,9 +740,7 @@
     private async Task SourceDbChanged()
     {
         selectedTables.Clear(); columns = []; preview = null; comparison = null;
-        // new jobs: one schema per source database by default (ERP -> erp), unless the user typed a schema
-        if (IsNew && !schemaTouched && !string.IsNullOrEmpty(job.SourceDatabase))
-            job.TargetSchema = TargetTableManager.SuggestSchema(job.SourceDatabase);
+        SuggestSchema();
         await LoadTablesAsync();
     }
 
@@ -749,7 +768,7 @@
             var only = tables.First(x => selectedTables.Contains(x.Key));
             job.SourceSchema = only.Schema; job.SourceTable = only.Name;
             if (string.IsNullOrWhiteSpace(job.TargetTable) || IsNew) job.TargetTable = only.Name;
-            if (IsNew) job.Name = $"{job.SourceDatabase}_{only.Schema}_{only.Name}";
+            if (IsNew) job.Name = SourceNames.Job(SourceServerName, job.SourceDatabase, only.Schema, only.Name, allJobs);
             await LoadColumnsAsync(only.Schema, only.Name, applyColumnList: false);
             await LoadChangeTrackingStatusAsync();
         }
@@ -821,6 +840,7 @@
     private async Task TargetServerChanged()
     {
         job.TargetDatabase = ""; targetSchemas = []; comparison = null;
+        SuggestSchema();
         await LoadTargetDbsAsync(keepSelection: false);
     }
 
@@ -843,6 +863,7 @@
     private async Task TargetDbChanged()
     {
         comparison = null;
+        SuggestSchema();
         if (string.IsNullOrEmpty(job.TargetDatabase)) return;
         await Safe(async () => targetSchemas = await Catalog.SchemasAsync(job.TargetServerId, job.TargetDatabase));
         await Safe(async () => existingTargetTables = (await Catalog.TablesAsync(job.TargetServerId, job.TargetDatabase))
@@ -902,7 +923,7 @@
                     j.SplitColumn = null;   // each table splits on its own clustered index / primary key
                     j.TargetTable = TargetFor(t);
                     j.TargetStorage = storages[t.Key];
-                    j.Name = string.IsNullOrWhiteSpace(job.Name) ? $"{job.SourceDatabase}_{t.Schema}_{t.Name}" : $"{job.Name.Trim()}_{j.TargetTable}";
+                    j.Name = string.IsNullOrWhiteSpace(job.Name) ? SourceNames.Job(SourceServerName, job.SourceDatabase, t.Schema, t.Name, allJobs) : $"{job.Name.Trim()}_{j.TargetTable}";
                     await EnsureRebuildTargetIsFreeAsync(j);
                     await Repo.SaveExtractJobAsync(j, user);
                     await Dependencies.SaveAsync(new JobRef(JobRef.Extract, j.ExtractJobId), j.TriggerMode, upstreams, user);
